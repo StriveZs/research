@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import re
 from urllib.parse import parse_qs, urlsplit
-from urllib.request import urlopen
+import subprocess
 
 PROFILE = '_Xo9oooAAAAJ'
 URL = 'https://scholar.google.com/citations?hl=en&user=' + PROFILE
@@ -159,8 +159,10 @@ def main():
     if args.file:
         body = args.file.read_text(encoding='utf-8')
     else:
-        with urlopen(URL, timeout=35) as response:
-            body = response.read(2_000_000).decode('utf-8')
+        body = subprocess.check_output([
+            'curl', '-qfsSL', '--max-time', '35', '--max-filesize', '2000000',
+            '--proto', '=https', URL
+        ]).decode('utf-8')
     fresh = parse(body, previous, today)
     updated = render(html, fresh)
     page.write_text(updated, encoding='utf-8')
