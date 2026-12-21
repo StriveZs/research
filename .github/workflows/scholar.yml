@@ -1,0 +1,81 @@
+name: Academic homepage
+on:
+  workflow_dispatch:
+    inputs:
+      refresh:
+        description: Refresh Google Scholar before publishing
+        type: boolean
+        default: true
+  schedule:
+    # 20:23 Beijing. The script checks month-end, including leap years, and retries on days 1 and 2.
+    - cron: '23 12 1,2,28-31 * *'
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+concurrency:
+  group: academic-pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    outputs:
+      publish: ${{ steps.snapshot.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Check the last successful snapshot and calendar logic
+        run: |
+          python3 -B .github/scholar/test_sync.py
+          python3 -B .github/scholar/sync.py --check
+      - name: Check month end
+        if: github.event_name == 'schedule'
+        run: python3 -B .github/scholar/sync.py --scheduled
+      - name: Manual refresh
+        if: github.event_name == 'workflow_dispatch' && inputs.refresh
+        run: python3 -B .github/scholar/sync.py
+      - name: Save validated counters
+        id: snapshot
+        run: |
+          python3 -B .github/scholar/sync.py --check
+          if ! git diff --quiet -- index.html .github/scholar/scholar.json; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -- index.html .github/scholar/scholar.json
+            git commit -m "Refresh dated Google Scholar citation counts"
+            git push origin HEAD:main
+          elif [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            exit 0
+          fi
+          echo 'publish=true' >> "$GITHUB_OUTPUT"
+      - name: Package public files only
+        if: steps.snapshot.outputs.publish == 'true'
+        run: |
+          mkdir _site
+          cp -R index.html academic.css profile.jpg figures publications.bib publications.js scene.js symbol.svg robots.txt sitemap.xml _site/
+      - uses: actions/upload-pages-artifact@v3
+        if: steps.snapshot.outputs.publish == 'true'
+        with:
+          path: _site
+          retention-days: 1
+  deploy:
+    needs: build
+    if: needs.build.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.pages.outputs.page_url }}
+    steps:
+      - id: pages
+        uses: actions/deploy-pages@v4
