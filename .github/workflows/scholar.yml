@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       refresh:
-        description: Refresh Google Scholar before publishing
+        description: Refresh Scholar before publishing (SerpApi fallback if configured)
         type: boolean
         default: true
   schedule:
@@ -37,9 +37,13 @@ jobs:
           python3 -B .github/scholar/sync.py --check
       - name: Check month end
         if: github.event_name == 'schedule'
+        env:
+          SERPAPI_API_KEY: ${{ secrets.SERPAPI_API_KEY }}
         run: python3 -B .github/scholar/sync.py --scheduled
       - name: Manual refresh
         if: github.event_name == 'workflow_dispatch' && inputs.refresh
+        env:
+          SERPAPI_API_KEY: ${{ secrets.SERPAPI_API_KEY }}
         run: python3 -B .github/scholar/sync.py
       - name: Save validated counters
         id: snapshot

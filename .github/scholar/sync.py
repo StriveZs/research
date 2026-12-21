@@ -2,10 +2,12 @@
 import argparse
 from datetime import date, datetime, timedelta, timezone
 from html.parser import HTMLParser
+from http.client import HTTPSConnection, HTTPException
 import json
+import os
 from pathlib import Path
 import re
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 import subprocess
 
 PROFILE = '_Xo9oooAAAAJ'
@@ -25,7 +27,7 @@ def due(today, last):
 
 
 def number(value):
-    value = value.strip()
+    value = str(value).strip()
     if not re.fullmatch(r'[0-9]{1,10}|[0-9]{1,3}(?:,[0-9]{3}){1,3}', value):
         raise ValueError('Invalid Scholar counter')
     return int(value.replace(',', ''))
@@ -87,6 +89,10 @@ def parse(html, previous, today):
         raise ValueError('Missing profile or incomplete metrics')
     total, h, i10 = map(number, counters[::2])
     years, bars = values['gsc_g_t'], values['gsc_g_al']
+    return snapshot(previous, today, total, h, i10, years, bars, profile.rows)
+
+
+def snapshot(previous, today, total, h, i10, years, bars, rows):
     if (not years or len(years) != len(bars) or years != sorted(set(years))
             or not all(re.fullmatch('20[0-9]{2}', y) for y in years)
             or int(years[-1]) < int(max(previous['years']))):
@@ -94,17 +100,90 @@ def parse(html, previous, today):
     annual = dict(zip(years, map(number, bars)))
     papers = {}
     for pid in previous['papers']:
-        row = profile.rows.get(pid, {})
+        row = rows.get(pid, {})
         if 'count' not in row or not re.fullmatch(r'[0-9]{1,22}(?:,[0-9]{1,22})*', row.get('cites','')):
             raise ValueError('Missing or incomplete paper ' + pid)
         papers[pid] = dict(count=row['count'], cites=row['cites'])
     # Scholar's annual graph and all-time count can differ. Never synthesize either.
     if (not papers or not max(annual.values()) or total < previous['citations'] * .8
+            or not set(previous['years']).issubset(annual)
+            or sum(r['count'] for r in papers.values()) < sum(r['count'] for r in previous['papers'].values()) * .8
             or not 0 < h <= total or not 0 < i10 <= total // 10
             or any(r['count'] > total for r in papers.values())
             or date.fromisoformat(previous['date']) > today):
         raise ValueError('Suspicious or stale snapshot, keeping previous version')
     return dict(date=today.isoformat(), citations=total, h=h, i10=i10, years=annual, papers=papers)
+
+
+def serpapi_profile(key):
+    # One profile query covers up to 100 works. Never log the URL or forward the key on redirects.
+    params = urlencode(dict(engine='google_scholar_author', author_id=PROFILE,
+                            hl='en', num=100, api_key=key))
+    conn = HTTPSConnection('serpapi.com', timeout=60)
+    try:
+        conn.request('GET', '/search.json?' + params)
+        response = conn.getresponse()
+        if response.status != 200:
+            raise RuntimeError(f'SerpApi HTTP {response.status}. Previous snapshot retained.')
+        return json.loads(response.read(2_000_000))
+    except (OSError, HTTPException, ValueError):
+        raise RuntimeError('SerpApi request or JSON decoding failed. Previous snapshot retained.') from None
+    finally:
+        conn.close()
+
+
+def parse_serpapi(data, previous, today):
+    params = data['search_parameters']
+    if (data.get('error') or data['search_metadata']['status'] != 'Success'
+            or params['engine'] != 'google_scholar_author' or params['author_id'] != PROFILE
+            or data['author']['name'].strip() != 'Song Zhang'):
+        raise ValueError('Unexpected SerpApi profile')
+    summary = data['cited_by']
+    # The documentation also shows localized metric keys. Only take the all-time column.
+    labels = {'citations':'citations', 'h_index':'h', 'i10_index':'i10',
+              'indice_h':'h', 'indice_i10':'i10'}
+    metrics = {}
+    for item in summary['table']:
+        for label, columns in item.items():
+            field = labels.get(label.lower().replace('-', '_'))
+            if field is None or field in metrics:
+                raise ValueError('Unexpected SerpApi metrics')
+            metrics[field] = number(columns['all'])
+    years = [str(entry['year']) for entry in summary['graph']]
+    bars = [entry['citations'] for entry in summary['graph']]
+    rows = {}
+    for article in data['articles']:
+        owner, pid = article['citation_id'].split(':')
+        if owner != PROFILE or pid in rows:
+            raise ValueError('Unexpected SerpApi paper ID')
+        if pid not in previous['papers']:
+            continue
+        cited = article['cited_by']
+        query = parse_qs(urlsplit(cited['link']).query)
+        rows[pid] = dict(count=number(cited['value']), cites=query['cites'][0])
+    return snapshot(previous, today, metrics['citations'], metrics['h'], metrics['i10'], years, bars, rows)
+
+
+def refresh(previous, today):
+    # Keep the optional key out of the Google request and its subprocess environment.
+    key = os.environ.pop('SERPAPI_API_KEY', '').strip()
+    try:
+        body = subprocess.check_output([
+            'curl', '-qfsSL', '--max-time', '35', '--max-filesize', '2000000',
+            '--proto', '=https', URL
+        ]).decode('utf-8')
+        result = parse(body, previous, today)
+        print('Source: Google Scholar')
+        return result
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, IndexError):
+        print('Google Scholar is unavailable or returned an incomplete profile.')
+    if not key:
+        raise RuntimeError('Set SERPAPI_API_KEY in Actions secrets to enable fallback. Previous snapshot retained.')
+    print('Trying SerpApi Google Scholar Author API.')
+    try:
+        return parse_serpapi(serpapi_profile(key), previous, today)
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError):
+        raise RuntimeError('SerpApi profile failed validation. Previous snapshot retained.') from None
 
 
 def once(html, pattern, replacement):
@@ -157,13 +236,9 @@ def main():
         print('Snapshot validated. No request needed.')
         return
     if args.file:
-        body = args.file.read_text(encoding='utf-8')
+        fresh = parse(args.file.read_text(encoding='utf-8'), previous, today)
     else:
-        body = subprocess.check_output([
-            'curl', '-qfsSL', '--max-time', '35', '--max-filesize', '2000000',
-            '--proto', '=https', URL
-        ]).decode('utf-8')
-    fresh = parse(body, previous, today)
+        fresh = refresh(previous, today)
     updated = render(html, fresh)
     page.write_text(updated, encoding='utf-8')
     path.write_text(json.dumps(fresh, indent=2) + '\n', encoding='utf-8')
